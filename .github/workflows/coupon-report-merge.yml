@@ -1,0 +1,155 @@
+name: 쿠폰 제보 중복 자동 정리
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: '실제 반영 (선택 해제 시 읽기 전용 테스트)'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '3-58/5 * * * *'
+
+permissions:
+  contents: read
+concurrency:
+  group: coupon-report-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: github.event_name == 'workflow_dispatch' || vars.COUPON_MERGE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GOOGLE_SHEETS_CREDENTIALS: ${{ secrets.GOOGLE_SHEETS_CREDENTIALS }}
+      COUPON_SHEET_ID: ${{ secrets.COUPON_SHEET_ID }}
+      APPLY: ${{ github.event_name == 'schedule' || inputs.apply == true }}
+    steps:
+      - name: 연결 설정 확인
+        id: config
+        shell: bash
+        run: |
+          if [[ -n "$GOOGLE_SHEETS_CREDENTIALS" && -n "$COUPON_SHEET_ID" ]]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            echo 'Google Sheets 인증 설정 전: 변경 없음'
+          fi
+      - name: Python 준비
+        if: steps.config.outputs.ready == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 인증 라이브러리 설치
+        if: steps.config.outputs.ready == 'true'
+        run: python -m pip install 'google-auth[requests]>=2.35,<3'
+      - name: 제보 확인 및 기존 행 반영
+        if: steps.config.outputs.ready == 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, re
+          from urllib.parse import quote
+          from google.oauth2 import service_account
+          from google.auth.transport.requests import AuthorizedSession
+
+          HEADER = ['쿠폰코드','관리 상태','등록 경로','확인 날짜','제보 메모']
+          SOURCES = {'이용자 코드 추가 제보','이용자 사용 불가 제보'}
+          STATES = {'보류','활성화','숨김'}
+
+          def normalize(row):
+              return (list(row) + ['', '', '', '', ''])[:5]
+
+          def key(value):
+              s = re.sub(r'\s+', '', str(value or ''))
+              return s.upper() if re.fullmatch(r'[A-Za-z0-9]{5,24}',s) else ''
+
+          def plan(rows):
+              if not rows or normalize(rows[0]) != HEADER:
+                  raise ValueError('쿠폰 관리 시트 헤더 불일치: 변경 중지')
+              groups = {}
+              for i, raw in enumerate(rows[1:], 1):
+                  row = normalize(raw)
+                  k = key(row[0])
+                  if k:
+                      groups.setdefault(k, []).append((i,row))
+              changes = []
+              for group in groups.values():
+                  first, original = group[0]
+                  if str(original[1]).strip() not in STATES:
+                      continue
+                  # 이미 관리자가 처리한 과거 중복 행은 변경하지 않음.
+                  pending = [(i,r) for i,r in group[1:]
+                             if str(r[1]).strip() == '보류' and str(r[2]).strip() in SOURCES]
+                  if not pending:
+                      continue
+                  # 보류 제보보다 뒤에 확정 처리된 행이 있으면 자동 변경하지 않음.
+                  if any(i > pending[-1][0] and str(r[1]).strip() != '보류'
+                         for i,r in group[1:]):
+                      continue
+                  last_report = pending[-1][1]
+                  changes.append((first,original,pending,last_report))
+              return changes
+
+          def test():
+              orig = ['ABC123','활성화','직접 확인','2026-10-19','']
+              report = ['abc123','보류','이용자 사용 불가 제보','2026-12-06','만료 의심']
+              old = ['ABC123','숨김','이용자 사용 불가 제보','2026-11-10','']
+              new = ['NEW123','보류','이용자 코드 추가 제보','2026-12-06','']
+              p = plan([HEADER, orig, report, new])
+              assert len(p) == 1 and p[0][0] == 1 and p[0][2][0][0] == 2
+              assert plan([HEADER,orig,old,new]) == []
+              assert plan([HEADER,orig,report,old]) == []
+              assert plan([HEADER,new]) == []
+              assert len(plan([HEADER,orig,report,report])) == 1
+              assert plan([HEADER,report,[]]) == []
+          test()
+
+          credentials = service_account.Credentials.from_service_account_info(
+              json.loads(os.environ['GOOGLE_SHEETS_CREDENTIALS']),
+              scopes=['https://www.googleapis.com/auth/spreadsheets'])
+          session = AuthorizedSession(credentials)
+          url = 'https://sheets.googleapis.com/v4/spreadsheets/' + quote(os.environ['COUPON_SHEET_ID'], safe='')
+          def get(path='', params=None):
+              res = session.get(url+path,params=params,timeout=30)
+              res.raise_for_status()
+              return res.json()
+          def read_rows():
+              return get('/values/'+quote("'쿠폰 관리'!A1:E",safe=''),
+                         {'valueRenderOption':'UNFORMATTED_VALUE'}).get('values',[])
+          sheets = get(params={'fields':'sheets(properties(sheetId,title))'})['sheets']
+          sheet_id = next(s['properties']['sheetId'] for s in sheets if s['properties']['title']=='쿠폰 관리')
+          rows = read_rows()
+          changes = plan(rows)
+          print(f'기존 행으로 합칠 코드 {len(changes)}개 / 중복 보류 행 {sum(len(x[2]) for x in changes)}개')
+          if os.environ.get('APPLY','').lower() != 'true':
+              print('읽기 전용 테스트: 시트 변경 없음')
+              raise SystemExit(0)
+          if not changes:
+              raise SystemExit(0)
+          # 관리자 편집이나 신규 제보가 읽기 중 발생했으면 이번 실행은 건너뜀.
+          if read_rows() != rows:
+              print('시트 변경 감지: 다음 실행에서 재확인')
+              raise SystemExit(0)
+
+          def cell(v):
+              if v is None or v == '': return {}
+              if isinstance(v,bool): return {'userEnteredValue':{'boolValue':v}}
+              if isinstance(v,(int,float)): return {'userEnteredValue':{'numberValue':v}}
+              return {'userEnteredValue':{'stringValue':str(v)}}
+          def update(i, start, values):
+              return {'updateCells': {'range': {'sheetId':sheet_id,'startRowIndex':i,'endRowIndex':i+1,
+                      'startColumnIndex':start,'endColumnIndex':start+len(values)},
+                      'rows':[{'values':[cell(v) for v in values]}], 'fields':'userEnteredValue'}}
+          requests = []
+          for i,original,pending,last in changes:
+              # A열의 기존 쿠폰 표기와 행 위치는 유지. B:E만 갱신.
+              requests.append(update(i,1,['보류',last[2],last[3],last[4]]))
+              # 행 삭제 대신 A:E 값만 비워 인접 행 위치와 서식을 유지.
+              for j,_ in pending:
+                  requests.append(update(j,0,['','','','','']))
+          res = session.post(url+':batchUpdate',json={'requests':requests},timeout=30)
+          res.raise_for_status()
+          print('반영 완료. 중복 보류 행의 값만 비웠으며 기존 확정 행은 유지했습니다.')
+          PY
